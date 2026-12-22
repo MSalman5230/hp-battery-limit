@@ -1,0 +1,6 @@
+PACKAGE_NAME="hp-battery-limit"
+PACKAGE_VERSION="@VERSION@"
+BUILT_MODULE_NAME[0]="hp_charge_ctl"
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+MAKE[0]="make KDIR=${kernel_source_dir}"
+AUTOINSTALL="yes"

@@ -1,0 +1,14 @@
+[Unit]
+Description=Keep the HP laptop battery between two charge levels
+
+[Service]
+ExecCondition=/usr/bin/battery-limit supported
+ExecStart=/usr/bin/battery-limit daemon
+# Always go back to normal charging when the service stops or crashes
+ExecStopPost=/usr/bin/battery-limit reset
+RuntimeDirectory=hp-battery-limit
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

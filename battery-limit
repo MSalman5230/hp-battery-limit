@@ -1,0 +1,104 @@
+#!/bin/sh
+# battery-limit - keep an HP laptop battery between two charge levels.
+set -u
+ROOT=${BATTERY_LIMIT_ROOT:-}            # only used by the tests
+CONF=$ROOT/etc/hp-battery-limit.conf
+RUN=$ROOT/run/hp-battery-limit
+MODE=$ROOT/sys/kernel/hp_charge_ctl/mode
+INTERVAL=15
+for BAT in "$ROOT"/sys/class/power_supply/BAT*; do break; done
+
+die()  { echo "battery-limit: $*" >&2; exit 1; }
+root() { [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "please run with sudo: sudo battery-limit $*"; }
+num()  { case $1 in ''|*[!0-9]*|0*|????*) return 1;; esac; }
+get()  { sed -n "s/^$1=\([A-Za-z0-9]*\)[[:space:]]*\$/\1/p" "$CONF" 2>/dev/null | tail -1; }
+
+valid() { num "$1" && num "$2" && [ "$1" -ge 20 ] && [ "$2" -le 95 ] && [ $(($2 - $1)) -ge 3 ]; }
+load() {
+    ENABLED=$(get ENABLED); START=$(get START); STOP=$(get STOP)
+    valid "$START" "$STOP" || { START=50 STOP=60; BADCONF=1; }
+}
+save() {
+    cat > "$CONF.new" <<EOF && chmod 644 "$CONF.new" && mv "$CONF.new" "$CONF"
+# Settings for hp-battery-limit. Easiest way to change them: sudo battery-limit set 50 60
+# Changes are picked up within $INTERVAL seconds.
+ENABLED=$1
+# start charging at or below this percentage
+START=$2
+# stop charging at or above this percentage
+STOP=$3
+EOF
+}
+
+LAST=
+apply() {   # apply auto|inhibit|discharge, only when needed
+    now=$(cat "$MODE" 2>/dev/null) || { echo "cannot read charge mode" >&2; return 1; }
+    now=${now%% *}
+    case $1:$now in
+        inhibit:auto|inhibit:charging*|discharge:auto|discharge:charging*|discharge:inhibit|auto:inhibit) ;;
+        *) [ "$1" = "$LAST" ] && return 0 ;;
+    esac
+    echo "$1" > "$MODE" || { echo "laptop refused mode $1" >&2; return 1; }
+    [ "$1" = "$LAST" ] || echo "battery $cap%: $2"
+    LAST=$1
+}
+tick() {
+    load
+    cap=$(cat "$BAT/capacity" 2>/dev/null); num "${cap:-}" || [ "${cap:-}" = 0 ] || { echo "cannot read battery level" >&2; cap='?'; apply auto "level unknown, normal charging"; return 1; }
+    if [ "$ENABLED" = no ]; then rm -f "$RUN/drain"; want=auto why="limit is off, normal charging"
+    elif [ "$cap" -gt "$STOP" ] && [ -e "$RUN/drain" ]; then want=discharge why="running from battery down to $STOP%"
+    elif [ "$cap" -ge "$STOP" ]; then rm -f "$RUN/drain"; want=inhibit why="charging stopped (limit $STOP%)"
+    elif [ "$cap" -le "$START" ]; then rm -f "$RUN/drain"; want=auto why="charging allowed (at or below $START%)"
+    else                                # in between: keep going the way we were
+        rm -f "$RUN/drain"
+        case $LAST in inhibit|discharge) want=inhibit why="charging stopped";; *) want=auto why="charging up to $STOP%";; esac
+    fi
+    apply "$want" "$why" && echo "$want" > "$RUN/state"
+}
+
+case ${1:-status} in
+status)
+    [ -r "$BAT/capacity" ] || die "no battery found"
+    load
+    echo "Battery:  $(cat "$BAT/capacity")% ($(cat "$BAT/status"))"
+    if [ "$ENABLED" = no ]; then echo "Limit:    off (charges to 100%)"
+    else echo "Limit:    stops at $STOP%, starts again at $START%"; fi
+    [ -z "${BADCONF:-}" ] || echo "Warning:  $CONF is missing or not valid, using 50-60%"
+    case $(cat "$RUN/state" 2>/dev/null) in
+        inhibit) echo "Now:      charging stopped, laptop runs from the charger";;
+        discharge) echo "Now:      running from the battery down to $STOP%";;
+        auto) echo "Now:      normal charging";;
+        *) echo "Now:      service is not running (see: systemctl status hp-battery-limit)";;
+    esac ;;
+set)
+    root "$@"; valid "${2:-}" "${3:-}" || die "usage: battery-limit set START STOP   (START 20 or more, STOP 95 or less, at least 3 apart)"
+    save yes "$2" "$3" && echo "Saved: stop at $3%, start again at $2%. Active within $INTERVAL seconds." ;;
+on|off)
+    root "$@"; load; [ "$1" = on ] && e=yes || e=no
+    save $e "$START" "$STOP" && echo "Limit is $1. Active within $INTERVAL seconds." ;;
+drain)
+    root "$@"; load; [ -d "$RUN" ] || die "the service is not running"
+    case ${2:-} in
+        stop) rm -f "$RUN/drain"; echo "Drain cancelled."; exit;;
+        '') ;;
+        *) die "usage: battery-limit drain [stop]";;
+    esac
+    [ "$ENABLED" != no ] || die "the limit is off; turn it on first: sudo battery-limit on"
+    [ "$(cat "$BAT/capacity")" -gt "$STOP" ] || die "battery is already at or below $STOP%"
+    : > "$RUN/drain"; echo "The laptop will run from its battery until $STOP%, then stop. Cancel with: sudo battery-limit drain stop" ;;
+# used by the package and the service
+supported) [ -e "$MODE" ] || modprobe -q hp_charge_ctl 2>/dev/null; [ -e "$MODE" ] ;;
+init)   [ -e "$CONF" ] || save yes 50 60 ;;
+reset)  [ ! -e "$MODE" ] || echo auto > "$MODE" ;;
+daemon) root "$@"; mkdir -p "$RUN"; while :; do tick; sleep $INTERVAL; done ;;
+tick)   mkdir -p "$RUN"; LAST=$(cat "$RUN/state" 2>/dev/null); tick ;;
+-h|--help|help|*)
+    cat <<EOF
+battery-limit                  show battery level and limit
+sudo battery-limit set 50 60   stop charging at 60%, start again at 50%
+sudo battery-limit off         charge to 100% (for example before travelling)
+sudo battery-limit on          use the limit again
+sudo battery-limit drain       run from the battery once until it is down to the limit
+EOF
+    case ${1:-} in -h|--help|help) ;; *) exit 2;; esac ;;
+esac
